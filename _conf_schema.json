@@ -11,6 +11,12 @@
         "hint": "订阅点赞用户的QQ号,可不填",
         "default": []
     },
+    "black_list_users": {
+        "description": "黑名单用户",
+        "type": "list",
+        "hint": "黑名单QQ号：该用户无法使用 赞我 指令，也不会被点赞（含 @点赞 与 订阅自动点赞）。也可用 /拉黑点赞 动态维护",
+        "default": []
+    },
     "zanwo_date": {
         "description": "点赞日期",
         "type": "string",
