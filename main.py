@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import re
 from datetime import datetime
 from typing import Optional
 from aiocqhttp import CQHttp
@@ -43,6 +44,7 @@ limit_responses = [
     "已经赞过啦，别再点啦！",
 ]
 
+# 命中黑名单时不作回应（静默），只记日志，避免黑名单用户感知被针对
 # 陌生人点赞回复
 stranger_responses = [
     "不加好友不赞",
@@ -60,7 +62,7 @@ stranger_responses = [
     "astrbot_plugin_zanwo",
     "Futureppo",
     "发送 赞我 自动点赞",
-    "1.0.8",
+    "1.1.0",
     "https://github.com/Futureppo/astrbot_plugin_zanwo",
 )
 class zanwo(Star):
@@ -74,6 +76,10 @@ class zanwo(Star):
         self.white_list_groups: list[str] = config.get("white_list_groups", [])
         # 订阅点赞的用户ID列表
         self.subscribed_users: list[str] = config.get("subscribed_users", [])
+        # 黑名单用户ID列表
+        self.black_list_users: list[str] = [
+            str(uid) for uid in config.get("black_list_users", [])
+        ]
         # 点赞日期
         self.zanwo_date: Optional[str] = config.get("zanwo_date", None)
 
@@ -83,11 +89,36 @@ class zanwo(Star):
             return str(group_id) in self.white_list_groups
         return True
 
+    def _is_blacklisted(self, user_id) -> bool:
+        """判断用户是否在黑名单中"""
+        return str(user_id) in self.black_list_users
+
+    def _filter_blacklisted(self, target_ids: list) -> list:
+        """剔除黑名单用户，其余原样返回"""
+        return [str(uid) for uid in target_ids if not self._is_blacklisted(uid)]
+
+    def _save_black_list(self) -> None:
+        self.config["black_list_users"] = list(self.black_list_users)
+        self.config.save_config()
+
+    @staticmethod
+    def _extract_ids(event: AiocqhttpMessageEvent) -> list:
+        """从 @ 或消息中的 QQ 号提取目标用户ID"""
+        ids = zanwo.get_ats(event)
+        if ids:
+            return ids
+        return re.findall(r"\d{5,12}", event.message_str or "")
+
     async def _run_like(
         self, event: AiocqhttpMessageEvent, target_ids: list[str]
     ) -> Optional[str]:
         if not self._is_group_allowed(event):
             return None
+        # 黑名单用户不能使用点赞功能，静默忽略
+        if self._is_blacklisted(event.get_sender_id()):
+            logger.info("黑名单用户 %s 尝试使用点赞功能，已忽略", event.get_sender_id())
+            return None
+        target_ids = self._filter_blacklisted(target_ids)
         if not target_ids:
             return None
         return await self._like(event.bot, target_ids)
@@ -99,7 +130,8 @@ class zanwo(Star):
 
     async def _trigger_auto_like(self, client: CQHttp):
         today = datetime.now().date().strftime("%Y-%m-%d")
-        subscribed_users = list(self.subscribed_users)
+        # 订阅列表里若有人被拉黑，自动点赞时同样跳过
+        subscribed_users = self._filter_blacklisted(self.subscribed_users)
         if not subscribed_users or self.zanwo_date == today:
             return
         self._save_zanwo_date(today)
@@ -126,7 +158,7 @@ class zanwo(Star):
         :param ids: 用户ID列表
         """
         replys = []
-        for id in ids:
+        for id in self._filter_blacklisted(ids):
             total_likes = 0
             username = (await client.get_stranger_info(user_id=int(id))).get(
                 "nickname", "未知用户"
@@ -208,6 +240,9 @@ class zanwo(Star):
         """订阅点赞"""
         sender_id = event.get_sender_id()
         event.session_id
+        if self._is_blacklisted(sender_id):
+            logger.info("黑名单用户 %s 尝试订阅点赞，已忽略", sender_id)
+            return
         if sender_id in self.subscribed_users:
             yield event.plain_result("你已经订阅点赞了哦~")
             return
@@ -235,6 +270,63 @@ class zanwo(Star):
             return
         users_str = "\n".join(self.subscribed_users).strip()
         yield event.plain_result(f"当前订阅点赞的用户ID列表：\n{users_str}")
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("拉黑点赞", alias={"拉黑赞"})
+    async def black_list_add(self, event: AiocqhttpMessageEvent):
+        """把用户加入点赞黑名单（可 @ 或直接带 QQ 号，支持多个）"""
+        targets = self._extract_ids(event)
+        if not targets:
+            yield event.plain_result("请 @ 要拉黑的用户，或直接带上 QQ 号")
+            return
+        added, existed = [], []
+        for uid in targets:
+            if self._is_blacklisted(uid):
+                existed.append(uid)
+                continue
+            self.black_list_users.append(uid)
+            added.append(uid)
+            # 顺手清掉订阅，避免每天的自动点赞继续命中
+            if uid in self.subscribed_users:
+                self.subscribed_users.remove(uid)
+        if added:
+            self._save_black_list()
+            yield event.plain_result(
+                f"已拉黑：{'、'.join(added)}\n该用户无法再使用点赞功能，也不会被点赞"
+            )
+        if existed:
+            yield event.plain_result(f"已在黑名单中：{'、'.join(existed)}")
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("取消拉黑点赞", alias={"解除拉黑点赞"})
+    async def black_list_remove(self, event: AiocqhttpMessageEvent):
+        """把用户移出点赞黑名单（可 @ 或直接带 QQ 号，支持多个）"""
+        targets = self._extract_ids(event)
+        if not targets:
+            yield event.plain_result("请 @ 要解除拉黑的用户，或直接带上 QQ 号")
+            return
+        removed, missing = [], []
+        for uid in dict.fromkeys(targets):
+            if self._is_blacklisted(uid):
+                self.black_list_users.remove(uid)
+                removed.append(uid)
+            else:
+                missing.append(uid)
+        if removed:
+            self._save_black_list()
+            yield event.plain_result(f"已解除拉黑：{'、'.join(removed)}")
+        if missing:
+            yield event.plain_result(f"不在黑名单中：{'、'.join(missing)}")
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("点赞黑名单", alias={"黑名单列表"})
+    async def black_list_show(self, event: AiocqhttpMessageEvent):
+        """查看点赞黑名单"""
+        if not self.black_list_users:
+            yield event.plain_result("当前点赞黑名单为空")
+            return
+        users_str = "\n".join(self.black_list_users).strip()
+        yield event.plain_result(f"当前点赞黑名单（共{len(self.black_list_users)}人）：\n{users_str}")
 
     @filter.permission_type(PermissionType.ADMIN)
     @filter.command("谁赞了bot", alias={"谁赞了你"})
